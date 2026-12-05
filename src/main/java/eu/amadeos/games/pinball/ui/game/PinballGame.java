@@ -27,6 +27,7 @@ import eu.amadeos.games.pinball.repository.PinballSettings;
 import javax.swing.SwingUtilities;
 import java.awt.Graphics2D;
 import java.awt.event.KeyEvent;
+import java.lang.ref.SoftReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -56,6 +57,8 @@ public final class PinballGame implements Arena {
     /** Table pixels per unit: the table picture is baked at this resolution. */
     static final double PIXELS_PER_UNIT = 4;
 
+    private static final System.Logger LOG = System.getLogger(PinballGame.class.getName());
+
     private static final ExecutorService BAKER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "pinball-bake");
         t.setDaemon(true);
@@ -68,8 +71,11 @@ public final class PinballGame implements Arena {
         final Table table;
         final Game game;
         final Robot robot;
+        /** The picture while this table is shown: it stays. */
         private volatile View view;
-        private boolean baking;
+        /** The picture while another table is shown: Java may take it back when memory runs short. */
+        private volatile SoftReference<View> spare = new SoftReference<>(null);
+        private volatile boolean baking;
 
         Machine(TableSpec spec, long seed) {
             this.spec = spec;
@@ -183,25 +189,53 @@ public final class PinballGame implements Arena {
 
     public void renderOverlay(Graphics2D g, double alpha) {
         Machine m = shown();
-        if (view(m) == null) cards.loading(g);
+        // the title card says it itself
+        if (view(m) == null && !(scenes.top() instanceof AttractScene)) cards.loading(g);
         scenes.renderOverlay(g, alpha);
     }
 
-    /** The table's picture, baked on a background thread the first time it is wanted. */
+    /**
+     * The table's picture, baked on a background thread the first time it is wanted. A rendered table takes
+     * about 250 MB, so only the shown table holds on to its picture; the others keep theirs softly, and Java
+     * drops them before it would run out of memory (three tables did not fit next to each other in 1 GB).
+     */
     private View view(Machine m) {
+        for (Machine other : machines) {
+            View v = other.view;
+            if (other != m && v != null) {
+                other.spare = new SoftReference<>(v);
+                other.view = null;
+            }
+        }
+        if (m.view == null) m.view = m.spare.get();
         if (m.view == null && !m.baking) {
             m.baking = true;
             Runnable bake = () -> {
-                // the pictures Blender rendered, where there are any; else the table drawn by hand
-                View v = RenderedView.load(m.table);
-                if (v == null || drawn) v = new TableView(m.table, new TableArt(m.table, PIXELS_PER_UNIT));
-                v.synchronous(synchronous);
-                m.view = v;
+                try {
+                    m.view = bake(m);
+                } finally {
+                    m.baking = false;
+                }
             };
             if (synchronous) bake.run();
             else BAKER.execute(bake);
         }
         return m.view;
+    }
+
+    /** The pictures Blender rendered, where there are any; else, or if they cannot be read, the table drawn by hand. */
+    private View bake(Machine m) {
+        View v = null;
+        if (!drawn) {
+            try {
+                v = RenderedView.load(m.table);
+            } catch (RuntimeException | OutOfMemoryError e) {
+                LOG.log(System.Logger.Level.ERROR, "Cannot load the rendered table " + m.spec.id() + ", drawing it instead", e);
+            }
+        }
+        if (v == null) v = new TableView(m.table, new TableArt(m.table, PIXELS_PER_UNIT));
+        v.synchronous(synchronous);
+        return v;
     }
 
     private Machine shown() {
